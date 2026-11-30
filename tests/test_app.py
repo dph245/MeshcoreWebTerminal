@@ -891,6 +891,44 @@ def test_received_scope_collision_and_unknown():
     assert packet_scope({**payload, 'pkt_payload': '00'}, ['#test186'])['candidates'] == []
 
 
+def test_known_scope_api_matches_buffered_packets_and_persists_offline(tmp_path):
+    path = str(tmp_path / 'scopes.db')
+    headers = {'X-Meshcore-Client': 'web'}
+    url = '/api/scopes/known'
+    payload = {'payload_type': 5, 'route_type': 0, 'transport_code': '9a470000',
+               'pkt_payload': 'aabbcc00112233445566778899'}
+    app = create_app(path, autoconnect=False)
+    with TestClient(app) as client:
+        bridge = app.state.bridge
+        bridge.channel_scopes = {'0': '#test186'}
+        bridge.log('RX_LOG_DATA', payload)
+        assert client.post(url, json={'action': 'add', 'name': 'test275'}).status_code == 403
+        for invalid in ('', '*', 'zwei Wörter', 'ü' * 15):
+            assert client.post(url, headers=headers, json={'action': 'add', 'name': invalid}).status_code == 422
+        added = client.post(url, headers=headers, json={'action': 'add', 'name': ' test275 '}).json()
+        assert added['status'] == 'offline'
+        assert added['scopes']['known'] == ['#test275']
+        assert added['events'][-1]['payload']['received_scope']['candidates'] == ['#test186', '#test275']
+        for name in ('#test275', 'Test275', '#test186'):
+            assert client.post(url, headers=headers, json={'action': 'add', 'name': name}).status_code == 200
+        for name in ('test186', 'Test275'):
+            assert client.post(url, headers=headers, json={'action': 'remove', 'name': name}).status_code == 200
+        current = client.get('/api/state').json()
+        assert current['scopes']['known'] == ['#test275']
+        assert current['scopes']['channels'] == {'0': '#test186'}
+        assert current['events'][-1]['payload']['received_scope']['candidates'] == ['#test186', '#test275']
+        removed = client.post(url, headers=headers, json={'action': 'remove', 'name': '#test275'}).json()
+        assert removed['events'][-1]['payload']['received_scope']['candidates'] == ['#test186']
+        client.post(url, headers=headers, json={'action': 'add', 'name': '#test275'}).raise_for_status()
+
+    app = create_app(path, autoconnect=False)
+    with TestClient(app) as client:
+        app.state.bridge.log('RX_LOG_DATA', payload)
+        current = client.get('/api/state').json()
+        assert current['scopes']['known'] == ['#test275']
+        assert current['events'][-1]['payload']['received_scope']['candidates'] == ['#test275']
+
+
 @pytest.mark.parametrize('packet_first', [True, False])
 @pytest.mark.parametrize('scoped', [True, False])
 def test_chat_scope_correlates_both_event_orders(bridge, packet_first, scoped):

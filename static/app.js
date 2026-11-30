@@ -4,6 +4,7 @@ let activeTab = 'terminal', pausedEvents = [], scopeChannel = '';
 let selection = null, paused = false, sending = false, backendOnline = false, historyVersion = 0;
 let messageRows = [], olderAvailable = false, connectionError = false;
 let scopeSaving = false, defaultScopeDirty = false, channelScopeDirty = false;
+let knownScopeSaving = false;
 let channelSaving = false, contactSaving = false;
 let pathHashSaving = false, pathHashDirty = false;
 let multiAcksSaving = false, multiAcksDirty = false;
@@ -242,6 +243,7 @@ function updateConnection() {
   renderMultiAcks();
   renderChannelManager();
   renderRoom();
+  renderKnownScopes();
   renderDiscoveries();
   renderTrace();
   renderContactManager();
@@ -508,6 +510,47 @@ $('path-hash-form').onsubmit=async e=>{
 };
 
 function scopeLabel(scope) {return scope === '*' ? 'Ohne Scope' : scope || 'Companion-Standard';}
+function renderKnownScopes() {
+  const names=state.scopes?.known||[], list=$('known-scope-list');
+  const signature=JSON.stringify(names);
+  if(list.dataset.names!==signature){
+    list.dataset.names=signature;
+    list.replaceChildren(...names.map(name=>{
+      const row=node('div','managed-channel');
+      const remove=node('button','button compact','Entfernen');
+      remove.type='button';
+      remove.setAttribute('aria-label',`${name} aus der Scope-Liste entfernen`);
+      remove.onclick=()=>changeKnownScope(name,'remove');
+      row.append(node('span','',name),remove);
+      return row;
+    }));
+    $('channel-scope-options').replaceChildren(...names.map(name=>{
+      const option=node('option');
+      option.value=name;
+      return option;
+    }));
+  }
+  const disabled=!backendOnline||knownScopeSaving;
+  $('known-scope-name').disabled=disabled;
+  $('known-scope-add').disabled=disabled;
+  for(const button of list.querySelectorAll('button'))button.disabled=disabled;
+}
+async function changeKnownScope(name, action) {
+  if(knownScopeSaving)return;
+  const feedback=$('known-scope-feedback');
+  knownScopeSaving=true;renderKnownScopes();
+  feedback.textContent='';
+  try{
+    applyState(await api('/api/scopes/known',{name,action}));
+    if(action==='add')$('known-scope-name').value='';
+    feedback.textContent=action==='add'?'Scope gespeichert.':'Scope aus der Liste entfernt.';
+  }catch(e){feedback.textContent=e.message;}
+  finally{knownScopeSaving=false;renderKnownScopes();}
+}
+$('known-scope-form').onsubmit=e=>{
+  e.preventDefault();
+  changeKnownScope($('known-scope-name').value,'add');
+};
 function renderScopes() {
   const scopes=state.scopes||{}, online=backendOnline&&state.status==='connected';
   $('default-scope-current').textContent=scopes.supported?(scopes.default||'Ohne Scope'):'Nicht verfügbar';

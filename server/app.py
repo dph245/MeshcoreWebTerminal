@@ -359,6 +359,7 @@ class Bridge:
         self.default_scope = None
         self.scope_supported = False
         self.channel_scopes = store.get_meta("channel_scopes", {})
+        self.known_scopes = store.get_meta("known_scopes", [])
         self.channel_keys = {}  # Memory only; never included in snapshots, logs or metadata.
         self.channel_hashes = {}
         self.channel_names = {}
@@ -389,7 +390,7 @@ class Bridge:
                            conversations=self.store.conversations(), routes=self.store.routes(), route_status=self.route_status,
                            rooms={key: {**room, "pending_send": key in self.room_sends} for key, room in self.rooms.items()},
                            scopes={"default": self.default_scope, "supported": self.scope_supported,
-                                   "channels": self.channel_scopes}))
+                                   "channels": self.channel_scopes, "known": self.known_scopes}))
 
     def emit(self, event, payload):
         if event == "message":
@@ -420,8 +421,7 @@ class Bridge:
                 "rssi": p.get("rssi", p.get("RSSI")),
             }
         if kind == "RX_LOG_DATA" and event["payload"].get("payload_type") == 5:
-            event["payload"]["received_scope"] = packet_scope(
-                event["payload"], [self.default_scope, *self.channel_scopes.values()])
+            event["payload"]["received_scope"] = packet_scope(event["payload"], self.scope_candidates())
             key = channel_packet_key(event["payload"])
             if key:
                 scope = event["payload"]["received_scope"]
@@ -1049,6 +1049,30 @@ class Bridge:
         self.default_scope = result.payload.get("scope_name", "")
         self.scope_supported = True
 
+    def scope_candidates(self):
+        return [self.default_scope, *self.channel_scopes.values(), *self.known_scopes]
+
+    def change_known_scope(self, setting):
+        name = normalize_scope(setting.name)
+        if name in ("", "*"):
+            raise HTTPException(422, "Gib einen benannten Scope ein.")
+        names = set(self.known_scopes)
+        if setting.action == "add":
+            names.add(name)
+        else:
+            names.discard(name)
+        updated = sorted(names)
+        if updated != self.known_scopes:
+            self.store.set_meta("known_scopes", updated)
+            self.known_scopes = updated
+            candidates = self.scope_candidates()
+            for event in self.events:
+                payload = event["payload"]
+                if event["type"] == "RX_LOG_DATA" and payload.get("received_scope", {}).get("status") == "scoped":
+                    payload["received_scope"].update(packet_scope(payload, candidates))
+            self.changed()
+        return self.snapshot()
+
     async def save_scope(self, setting):
         scope = normalize_scope(setting.scope)
         async with self.lock:
@@ -1642,6 +1666,11 @@ class ScopeInput(BaseModel):
     scope: str = Field(max_length=100)
 
 
+class KnownScopeInput(BaseModel):
+    name: str = Field(max_length=100)
+    action: Literal["add", "remove"]
+
+
 class PathHashInput(BaseModel):
     bytes: int = Field(strict=True, ge=1, le=3)
 
@@ -1833,6 +1862,10 @@ def create_app(db_path=None, autoconnect=None):
             return await request.app.state.bridge.save_scope(setting)
         except (RuntimeError, TimeoutError, ConnectionError) as exc:
             raise HTTPException(502, f"Scope konnte nicht bestätigt werden: {str(exc) or 'Timeout'}. Bitte aktualisieren.") from exc
+
+    @app.post("/api/scopes/known")
+    async def known_scopes(request: Request, setting: KnownScopeInput):
+        return request.app.state.bridge.change_known_scope(setting)
 
     async def channel_change(request, setting, remove):
         try:
