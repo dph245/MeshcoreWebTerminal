@@ -245,6 +245,19 @@ input::placeholder,textarea::placeholder{color:var(--muted);opacity:1}
 .discovery-panel{margin-bottom:20px}.discovery-hint{margin:0 22px 16px;color:var(--muted);font-size:14px;line-height:1.6}.discovery-panel>.search{margin:0 22px 12px}.discovery-details{display:flex;flex-direction:column;gap:5px}.discovery-details small{font-size:12px;overflow-wrap:anywhere}.discovery-panel .panel-heading{flex-wrap:wrap;gap:12px}
 
 .manage-contacts{margin:10px 6px}.contact-manager-search{margin:0 22px 12px}#contact-manager .panel-heading{flex-wrap:wrap;gap:12px}@media(max-width:700px){.manage-contacts{grid-column:1/-1;margin:8px 0}}
+.contact-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex-shrink:0;max-width:100%}
+.contact-favorite.button{min-width:36px;font-size:18px;line-height:1}
+.contact-favorite[aria-pressed=true]{color:var(--accent)}
+.contact-auto-add summary{cursor:pointer;font-size:15px;font-weight:550;padding-block:8px}
+.contact-auto-add form{display:grid;justify-items:start;gap:12px;font-size:14px}
+.contact-auto-add form>label,.contact-auto-add form p{margin:0}
+.contact-auto-add form p:empty{display:none}
+.contact-auto-add fieldset{margin:0;min-width:0;border:1px solid var(--line);border-radius:4px;padding:8px 12px}
+.contact-auto-add fieldset .scope-fields{gap:8px 16px}
+.contact-auto-add input[type=checkbox]{accent-color:var(--accent)}
+.contact-auto-add input[type=number]{flex:0 1 10rem}
+.contact-auto-add small{color:var(--muted)}
+@media(max-width:700px){#managed-contacts .discovery-details{flex-basis:100%}}
 
 /* Monitoring workspace: shared surface, aligned data, quiet controls. */
 .monitor .panel { background: transparent; border: 0; border-top: 1px solid var(--line); border-radius: 0; overflow: visible; }

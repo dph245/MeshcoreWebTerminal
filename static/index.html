@@ -72,7 +72,7 @@
       </section>
       <section id="channel-manager" role="tabpanel" aria-labelledby="channel-manager-nav" hidden><article class="panel channel-manager"><div class="panel-heading"><h2>Hashtag-Channels</h2><span id="channel-capacity" class="pill"></span></div><form id="add-channel-form" class="scope-form"><label for="new-channel-name">Channel-Name</label><div class="scope-fields"><input id="new-channel-name" placeholder="#mein-channel" required maxlength="100" autocomplete="off"><button id="add-channel" type="submit" class="button">Im Companion hinzufügen</button></div><p>Hashtag-Channels werden mit dem aus ihrem Namen abgeleiteten Schlüssel auf dem Companion gespeichert. Groß- und Kleinschreibung bleibt erhalten.</p></form><div id="managed-channels" class="managed-channels"></div><p id="channel-feedback" class="channel-feedback" role="status"></p></article></section>
       <section id="contact-manager" role="tabpanel" aria-labelledby="contact-manager-nav" hidden><article class="panel channel-manager">
-        <div class="panel-heading"><h2>Kontakte verwalten</h2><span id="managed-contact-count" class="count">0</span></div>
+        <div class="panel-heading"><h2>Kontakte verwalten <span id="managed-contact-count" class="count">0</span></h2><button id="refresh-contacts" type="button" class="button compact">Vom Companion neu laden</button></div>
         <form id="add-contact-form" class="scope-form">
           <label for="new-contact-name">Name</label>
           <div class="scope-fields"><input id="new-contact-name" required maxlength="31" placeholder="Name · maximal 31 UTF-8-Bytes" autocomplete="off"><select id="new-contact-type" aria-label="Gerätetyp"><option value="1">Chat</option><option value="2">Repeater</option><option value="3">Roomserver</option><option value="4">Sensor</option></select></div>
@@ -83,7 +83,32 @@
         <label class="search contact-manager-search"><input id="managed-contact-search" placeholder="Name oder Geräteschlüssel suchen …" aria-label="Gespeicherte Kontakte suchen"></label>
         <div id="managed-contacts" class="managed-channels"></div>
         <p id="contact-feedback" class="channel-feedback" role="status"></p>
-      </article></section>
+      </article>
+      <details class="panel contact-auto-add">
+        <summary>Automatische Kontaktübernahme aus Adverts</summary>
+        <form id="contact-auto-add-form" class="scope-form">
+          <label><input id="auto-add-all-types" type="checkbox"> Alle Kontakttypen übernehmen</label>
+          <fieldset id="auto-add-types">
+            <legend>Automatisch übernommene Kontakttypen</legend>
+            <div class="scope-fields">
+              <label><input id="auto-add-chat" type="checkbox"> Chat</label>
+              <label><input id="auto-add-repeater" type="checkbox"> Repeater</label>
+              <label><input id="auto-add-room" type="checkbox"> Roomserver</label>
+              <label><input id="auto-add-sensor" type="checkbox"> Sensor</label>
+            </div>
+          </fieldset>
+          <div id="auto-add-hop-setting" class="scope-fields">
+            <label for="auto-add-hops">Maximale Hops</label>
+            <input id="auto-add-hops" type="number" min="0" max="63" step="1" placeholder="Unbegrenzt" aria-describedby="auto-add-hop-help">
+            <small id="auto-add-hop-help">Leer = unbegrenzt, 0 = nur direkt empfangene Adverts.</small>
+          </div>
+          <p id="auto-add-no-hop-limit" hidden>Diese Companion-Firmware unterstützt kein Hop-Limit.</p>
+          <label><input id="auto-add-replace-oldest" type="checkbox"> Bei vollem Kontaktbuch den ältesten Nicht-Favoriten ersetzen</label>
+          <button id="save-contact-auto-add" class="button" type="submit">Im Companion speichern</button>
+          <p id="auto-add-availability"></p>
+          <p id="auto-add-feedback" role="status"></p>
+        </form>
+      </details></section>
       <section id="device-companion" role="tabpanel" aria-labelledby="device-companion-nav" hidden>
         <nav class="tabs device-tabs" role="tablist" aria-label="Companion-CLI">
           <button id="companion-console-nav" role="tab" aria-controls="companion-console" aria-selected="true">Konsole</button>

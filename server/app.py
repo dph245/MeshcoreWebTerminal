@@ -12,6 +12,7 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -19,8 +20,26 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from meshcore import EventType, MeshCore
 from meshcore.tcp_cx import TCPConnection
-from meshcore.packets import CommandType
+from meshcore.packets import CommandType, PacketType
 from pydantic import BaseModel, Field, SecretStr
+
+
+FAVORITE_FLAG = 0x01
+AUTO_ADD_FLAGS = {"replace_oldest": 0x01, "chat": 0x02, "repeater": 0x04, "room": 0x08, "sensor": 0x10}
+
+
+class CompanionTCPConnection(TCPConnection):
+    def set_reader(self, reader):
+        self.message_reader = reader
+        self.contact_mode = None
+        super().set_reader(SimpleNamespace(handle_rx=self.read_frame))
+
+    async def read_frame(self, frame):
+        # meshcore_py decodes SELF_INFO's manual_add_contacts byte as a bool.
+        # Keep the byte to read bit 0 and preserve the remaining bits on writes.
+        if frame and frame[0] == PacketType.SELF_INFO.value:
+            self.contact_mode = frame[47] if len(frame) > 47 else None
+        await self.message_reader.handle_rx(frame)
 
 
 def public(value):
@@ -347,6 +366,8 @@ class Bridge:
         self.error = None
         self.channels = store.get_meta("channels", [])
         self.contacts = store.get_meta("contacts", {})
+        self.contact_auto_add = None
+        self.connection = None
         self.discovered = store.get_meta("discovered", {})
         self.trace_timers = {}
         for measurement in self.store.traces():
@@ -384,7 +405,8 @@ class Bridge:
     def snapshot(self):
         self.prune_last_hops()
         return public(dict(status=self.status, error=self.error, host=self.host, port=self.port,
-                           channels=self.channels, contacts=self.contacts, discovered=self.discovered, info=self.info,
+                           channels=self.channels, contacts=self.contacts, contact_auto_add=self.contact_auto_add,
+                           discovered=self.discovered, info=self.info,
                            device=self.device, stats=self.stats, events=list(self.events), last_hops=self.last_hops,
                            repeaters=self.repeaters, traces=self.store.traces(), trace_limits=TRACE_LIMITS,
                            conversations=self.store.conversations(), routes=self.store.routes(), route_status=self.route_status,
@@ -439,9 +461,7 @@ class Bridge:
         name = event.type.name
         if name in ("DISCOVER_RESPONSE", "ADVERTISEMENT", "NEW_CONTACT") or (name == "RX_LOG_DATA" and p.get("payload_type") == 4):
             self.remember_discovery(name, p)
-        if name == "SELF_INFO":
-            self.info = p
-        elif name == "DEVICE_INFO":
+        if name == "DEVICE_INFO":
             self.device = p
         elif name.startswith("STATS_"):
             self.stats[name] = p
@@ -763,11 +783,15 @@ class Bridge:
         if not confirmed:
             raise RuntimeError(status["error"])
 
-    async def read_contact_route(self, target):
+    async def read_companion_contact(self, target):
         result = await self.raw_command("get_contact_by_key", bytes.fromhex(target))
         actual = public(result.payload)
         if result.type != EventType.NEXT_CONTACT or actual.get("public_key") != target:
-            raise RuntimeError("Kontaktpfad vom Companion nicht bestätigt.")
+            raise RuntimeError("Kontakt vom Companion nicht bestätigt.")
+        return actual
+
+    async def read_contact_route(self, target):
+        actual = await self.read_companion_contact(target)
         self.contacts[target] = actual
         if target not in self.store.routes():
             self.route_status.pop(target, None)
@@ -832,6 +856,25 @@ class Bridge:
         self.store.set_meta("contacts", self.contacts)
         self.changed()
 
+    async def save_contact_favorite(self, setting):
+        key = setting.target.lower()
+        async with self.lock:
+            self.require_ready()
+            contact = await self.read_companion_contact(key)
+            flags = contact["flags"]
+            updated = (flags & ~FAVORITE_FLAG) | int(setting.favorite)
+            if updated != flags:
+                # The firmware writes a whole contact. Use the freshly read
+                # record so a cached route, name or other flags do not replace it.
+                await self.command("change_contact_flags", dict(contact), updated)
+                contact = await self.read_companion_contact(key)
+            self.contacts[key] = contact
+            self.store.set_meta("contacts", self.contacts)
+            self.changed()
+            if bool(contact["flags"] & FAVORITE_FLAG) != setting.favorite:
+                raise HTTPException(502, "Favoritenstatus vom Companion nicht bestätigt.")
+            return self.snapshot()
+
     async def change_contact(self, setting, remove=False):
         key = setting.target.lower()
         if not remove:
@@ -875,6 +918,10 @@ class Bridge:
         self.contacts = public(result.payload)
         self.store.set_meta("contacts", self.contacts)
         await self.read_channels()
+        try:
+            await self.read_contact_auto_add()
+        except (RuntimeError, TimeoutError):
+            self.contact_auto_add = None
         try:
             await self.read_default_scope()
         except (RuntimeError, TimeoutError):
@@ -990,25 +1037,90 @@ class Bridge:
         self.device = public(result.payload)
 
     async def read_self_info(self):
+        if self.connection is not None:
+            self.connection.contact_mode = None
         result = await self.command("send_appstart")
         self.info = public(result.payload)
+
+    def contact_mode(self):
+        if self.connection is not None:
+            return self.connection.contact_mode
+        return self.info.get("manual_add_contacts")
+
+    async def read_contact_auto_add(self):
+        mode = self.contact_mode()
+        if type(mode) not in (int, bool):
+            self.contact_auto_add = None
+            return None
+        result = await self.command("get_autoadd_config")
+        flags = result.payload.get("config")
+        hops = result.payload.get("max_hops")
+        if (result.type != EventType.AUTOADD_CONFIG or type(flags) is not int or not 0 <= flags <= 255
+                or ("max_hops" in result.payload and (type(hops) is not int or not 0 <= hops <= 64))):
+            raise RuntimeError("Ungültige Einstellungen zur Kontaktübernahme.")
+        self.contact_auto_add = {
+            "all_types": not bool(mode & 1),
+            **{name: bool(flags & bit) for name, bit in AUTO_ADD_FLAGS.items()},
+            "hop_limit_supported": hops is not None,
+            "max_hops": hops - 1 if hops else None,
+        }
+        return flags
+
+    async def save_contact_auto_add(self, setting):
+        async with self.lock:
+            self.require_ready()
+            try:
+                await self.read_self_info()
+                flags = await self.read_contact_auto_add()
+                if flags is None:
+                    raise HTTPException(409, "Kontaktübernahme auf diesem Companion nicht verfügbar.")
+                current = self.contact_auto_add
+                updates = setting.model_dump(exclude_unset=True)
+                if "max_hops" in updates and not current["hop_limit_supported"]:
+                    raise HTTPException(409, "Diese Companion-Firmware unterstützt kein Hop-Limit.")
+                desired = {**current, **updates}
+                updated_flags = flags
+                for name, bit in AUTO_ADD_FLAGS.items():
+                    if name in updates:
+                        updated_flags = (updated_flags & ~bit) | (bit if desired[name] else 0)
+                hop_byte = None
+                if desired["max_hops"] != current["max_hops"]:
+                    hop_byte = 0 if desired["max_hops"] is None else desired["max_hops"] + 1
+                if updated_flags != flags or hop_byte is not None:
+                    await self.command("set_autoadd_config", updated_flags, hop_byte)
+                if desired["all_types"] != current["all_types"]:
+                    mode = (self.contact_mode() & ~1) | int(not desired["all_types"])
+                    # The short SET_OTHER_PARAMS frame only writes the contact mode.
+                    await self.command("send", bytes([CommandType.SET_OTHER_PARAMS.value, mode]),
+                                       [EventType.OK, EventType.ERROR])
+                await self.read_self_info()
+                await self.read_contact_auto_add()
+            except (RuntimeError, TimeoutError, ConnectionError):
+                self.contact_auto_add = None
+                self.changed()
+                raise
+            self.changed()
+            if self.contact_auto_add != desired:
+                raise HTTPException(502, "Einstellungen zur Kontaktübernahme vom Companion nicht bestätigt.")
+            return self.snapshot()
 
     async def save_multi_acks(self, setting):
         async with self.lock:
             self.require_ready()
             await self.read_device()
             await self.read_self_info()
-            limits = {"multi_acks": 1, "manual_add_contacts": 1, "adv_loc_policy": 2,
+            params = {**self.info, "manual_add_contacts": self.contact_mode()}
+            limits = {"multi_acks": 1, "manual_add_contacts": 255, "adv_loc_policy": 2,
                       "telemetry_mode_base": 3, "telemetry_mode_loc": 3, "telemetry_mode_env": 3}
             if int(self.device.get("fw ver", 0)) < 7 or any(
-                (type(self.info.get(key)) not in (int, bool) if key == "manual_add_contacts"
-                 else type(self.info.get(key)) is not int) or not 0 <= self.info[key] <= maximum
+                (type(params.get(key)) not in (int, bool) if key == "manual_add_contacts"
+                 else type(params.get(key)) is not int) or not 0 <= params[key] <= maximum
                 for key, maximum in limits.items()
             ):
                 raise HTTPException(409, "ACK-Einstellung oder Companion-Parameter nicht verfügbar.")
             # SET_OTHER_PARAMS writes several settings at once. Preserve the
             # values freshly read from the companion, including telemetry.
-            updated = {**self.info, "multi_acks": int(setting.enabled)}
+            updated = {**params, "multi_acks": int(setting.enabled)}
             try:
                 await self.command("set_other_params_from_infos", updated)
                 await self.read_self_info()
@@ -1118,7 +1230,8 @@ class Bridge:
             try:
                 self.status, self.error = "connecting", None
                 self.changed()
-                self.radio = MeshCore(TCPConnection(self.host, self.port), default_timeout=5)
+                self.connection = CompanionTCPConnection(self.host, self.port)
+                self.radio = MeshCore(self.connection, default_timeout=5)
                 self.radio.set_decrypt_channel_logs(True)
                 for kind in EventType:
                     self.radio.subscribe(kind, self.on_event)
@@ -1160,6 +1273,8 @@ class Bridge:
                     with suppress(Exception):
                         await asyncio.wait_for(self.radio.disconnect(), 5)
                 self.radio = None
+                self.connection = None
+                self.contact_auto_add = None
                 self.status = "reconnecting" if self.desired else "offline"
                 self.changed()
             await asyncio.sleep(5 if self.desired else .1)
@@ -1635,6 +1750,20 @@ class ContactInput(RoomTarget):
     type: int = Field(strict=True, ge=1, le=4)
 
 
+class ContactFavorite(RoomTarget):
+    favorite: bool = Field(strict=True)
+
+
+class ContactAutoAdd(BaseModel):
+    all_types: bool = Field(default=False, strict=True)
+    replace_oldest: bool = Field(default=False, strict=True)
+    chat: bool = Field(default=False, strict=True)
+    repeater: bool = Field(default=False, strict=True)
+    room: bool = Field(default=False, strict=True)
+    sensor: bool = Field(default=False, strict=True)
+    max_hops: int | None = Field(default=None, strict=True, ge=0, le=63)
+
+
 class RepeaterAction(RoomTarget):
     action: Literal["login", "logout", "command"]
     value: SecretStr = SecretStr("")
@@ -1817,6 +1946,20 @@ def create_app(db_path=None, autoconnect=None):
     @app.post("/api/contacts/remove")
     async def remove_contact(request: Request, setting: RoomTarget):
         return await contact_change(request, setting, True)
+
+    @app.post("/api/contacts/favorite")
+    async def contact_favorite(request: Request, setting: ContactFavorite):
+        try:
+            return await request.app.state.bridge.save_contact_favorite(setting)
+        except (RuntimeError, TimeoutError, ConnectionError) as exc:
+            raise HTTPException(502, "Favoritenänderung unbestätigt. Bitte Kontakte neu laden.") from exc
+
+    @app.post("/api/contacts/auto-add")
+    async def contact_auto_add(request: Request, setting: ContactAutoAdd):
+        try:
+            return await request.app.state.bridge.save_contact_auto_add(setting)
+        except (RuntimeError, TimeoutError, ConnectionError) as exc:
+            raise HTTPException(502, "Einstellungen zur Kontaktübernahme unbestätigt. Bitte Kontakte neu laden.") from exc
 
     @app.post("/api/routes")
     async def routes(request: Request, setting: RouteInput):

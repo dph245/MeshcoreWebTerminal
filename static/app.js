@@ -6,6 +6,11 @@ let messageRows = [], olderAvailable = false, connectionError = false;
 let scopeSaving = false, defaultScopeDirty = false, channelScopeDirty = false;
 let knownScopeSaving = false;
 let channelSaving = false, contactSaving = false;
+let autoAddSaving = false, autoAddDraft = null;
+const autoAddFields = {
+  all_types:'auto-add-all-types', chat:'auto-add-chat', repeater:'auto-add-repeater',
+  room:'auto-add-room', sensor:'auto-add-sensor', max_hops:'auto-add-hops', replace_oldest:'auto-add-replace-oldest'
+};
 let pathHashSaving = false, pathHashDirty = false;
 let multiAcksSaving = false, multiAcksDirty = false;
 let roomSaving = false, discoveryBusy = false, repeaterBusy = false;
@@ -409,7 +414,7 @@ $('room-logout').onclick=async()=>{
 };
 function renderContactManager() {
   const online=backendOnline&&state.status==='connected';
-  for(const id of ['new-contact-name','new-contact-key','new-contact-type','add-contact']) $(id).disabled=!online||contactSaving;
+  for(const id of ['new-contact-name','new-contact-key','new-contact-type','add-contact','refresh-contacts']) $(id).disabled=!online||contactSaving;
   const contacts=Object.entries(state.contacts).filter(([key,c])=>key.length===64&&!c.unknown)
     .sort((a,b)=>(a[1].adv_name||a[0]).localeCompare(b[1].adv_name||b[0]));
   $('managed-contact-count').textContent=contacts.length;
@@ -420,35 +425,94 @@ function renderContactManager() {
     if(!`${name} ${key}`.toLowerCase().includes(search))continue;
     const row=node('div','managed-channel'), details=node('span','discovery-details');
     details.append(node('strong','',name),node('small','',key),node('small','',{1:'Chat',2:'Repeater',3:'Roomserver',4:'Sensor'}[c.type]||'Typ unbekannt'));
+    const actions=node('div','contact-actions');
+    const isFavorite=Boolean(c.flags&1);
+    const favorite=node('button','button compact contact-favorite',isFavorite?'★':'☆');
+    favorite.type='button';favorite.disabled=!online||contactSaving;
+    favorite.setAttribute('aria-label',`Favorit: ${name}`);
+    favorite.setAttribute('aria-pressed',String(isFavorite));
+    favorite.title=isFavorite?'Favoritenmarkierung entfernen':'Als Favorit markieren';
+    favorite.onclick=()=>changeContact('/api/contacts/favorite',{target:key,favorite:!isFavorite},
+      isFavorite?'Favoritenmarkierung entfernt.':'Kontakt als Favorit gespeichert.');
     const remove=node('button','button compact','Löschen');
     remove.type='button';remove.disabled=!online||contactSaving;
     remove.setAttribute('aria-label',`${name} vom Companion löschen`);
-    remove.onclick=()=>changeContact('/api/contacts/remove',{target:key});
-    row.append(details);
+    remove.onclick=()=>changeContact('/api/contacts/remove',{target:key},'Kontakt gelöscht und bestätigt. Der Nachrichtenverlauf bleibt erhalten.');
+    actions.append(favorite);
     if([1,2,3].includes(c.type)) {
       const routing=node('button','button compact',state.routes?.[key]?'MANUAL · Route':'AUTO · Route');
-      routing.type='button';routing.onclick=()=>openRouteEditor(key);row.append(routing);
+      routing.type='button';routing.onclick=()=>openRouteEditor(key);actions.append(routing);
     }
-    row.append(remove);list.append(row);
+    actions.append(remove);row.append(details,actions);list.append(row);
   }
   if(!list.children.length)list.append(node('p','nav-empty',contacts.length?'Keine passenden Kontakte.':'Keine gespeicherten Kontakte vorhanden.'));
+  renderContactAutoAdd();
 }
-async function changeContact(path, body) {
+async function changeContact(path, body, message) {
   if(contactSaving)return;
   contactSaving=true;renderContactManager();$('contact-feedback').textContent='Companion wird aktualisiert …';
   try {
     applyState(await api(path,body));
     if(path==='/api/contacts')$('add-contact-form').reset();
-    $('contact-feedback').textContent=path==='/api/contacts'?'Kontakt im Companion gespeichert und bestätigt.':'Kontakt gelöscht und bestätigt. Der Nachrichtenverlauf bleibt erhalten.';
+    $('contact-feedback').textContent=message;
   } catch(e) {$('contact-feedback').textContent=e.message;}
   finally {contactSaving=false;renderContactManager();}
 }
 $('managed-contact-search').oninput=renderContactManager;
+$('refresh-contacts').onclick=()=>changeContact('/api/refresh',{},'Kontakte und Einstellungen vom Companion geladen.');
 $('add-contact-form').onsubmit=e=>{
   e.preventDefault();if($('add-contact').disabled)return;
   const name=$('new-contact-name').value.trim();
   if(!name||encoder.encode(name).length>31){$('contact-feedback').textContent='Der Name muss 1–31 UTF-8-Bytes lang sein.';return;}
-  changeContact('/api/contacts',{target:$('new-contact-key').value.trim(),name,type:Number($('new-contact-type').value)});
+  changeContact('/api/contacts',{target:$('new-contact-key').value.trim(),name,type:Number($('new-contact-type').value)},
+    'Kontakt im Companion gespeichert und bestätigt.');
+};
+
+function renderContactAutoAdd() {
+  const config=state.contact_auto_add;
+  const online=backendOnline&&state.status==='connected';
+  const unavailable=!online||!config;
+  for(const [name,id] of Object.entries(autoAddFields)) {
+    const field=$(id);
+    if(!autoAddDraft||!config) {
+      if(name==='max_hops') field.value=config?.max_hops??'';
+      else field.checked=Boolean(config?.[name]);
+    }
+    field.disabled=unavailable||autoAddSaving||(name==='max_hops'&&!config?.hop_limit_supported);
+  }
+  if(!config)autoAddDraft=null;
+  $('auto-add-types').disabled=$('auto-add-all-types').checked;
+  $('auto-add-hop-setting').hidden=!config?.hop_limit_supported;
+  $('auto-add-no-hop-limit').hidden=!config||config.hop_limit_supported;
+  $('auto-add-availability').textContent=online
+    ? (config?'':'Einstellungen zur Kontaktübernahme sind auf diesem Companion aktuell nicht verfügbar.')
+    : 'Zum Lesen und Speichern den Companion verbinden.';
+  $('save-contact-auto-add').disabled=unavailable||autoAddSaving||!autoAddDraft;
+}
+$('contact-auto-add-form').oninput=()=>{
+  autoAddDraft??=state.contact_auto_add;
+  $('auto-add-feedback').textContent='';
+  renderContactAutoAdd();
+};
+$('contact-auto-add-form').onsubmit=async e=>{
+  e.preventDefault();
+  if($('save-contact-auto-add').disabled)return;
+  const updates={};
+  for(const [name,id] of Object.entries(autoAddFields)) {
+    const field=$(id);
+    if(name==='max_hops'&&!state.contact_auto_add.hop_limit_supported)continue;
+    const value=name==='max_hops'?(field.value===''?null:field.valueAsNumber):field.checked;
+    if(value!==autoAddDraft[name])updates[name]=value;
+  }
+  if(!Object.keys(updates).length){autoAddDraft=null;renderContactAutoAdd();return;}
+  autoAddSaving=true;renderContactAutoAdd();
+  $('auto-add-feedback').textContent='Companion wird aktualisiert …';
+  try {
+    const result=await api('/api/contacts/auto-add',updates);
+    autoAddDraft=null;applyState(result);
+    $('auto-add-feedback').textContent='Einstellungen im Companion gespeichert und bestätigt.';
+  } catch(e) {$('auto-add-feedback').textContent=e.message;}
+  finally {autoAddSaving=false;renderContactAutoAdd();}
 };
 
 function renderChannelManager() {

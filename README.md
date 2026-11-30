@@ -3,7 +3,7 @@
 Lokaler Webclient für einen MeshCore TCP-Companion auf **192.168.88.14:5000**.
 
 - Vorhandene Channels und Chat-Kontakte vom Companion laden
-- Kontaktverwaltung: Kontakte mit Name, Gerätetyp und vollständigem öffentlichen Schlüssel manuell hinzufügen oder vom Companion löschen; Änderungen werden zurückgelesen und bestätigt
+- Kontaktverwaltung im Companion mit Favoriten, manuellem Hinzufügen und Löschen sowie automatischer Übernahme aus Adverts
 - Hashtag-Channels im Companion hinzufügen und entfernen, einschließlich Rückleseprüfung
 - Channel-Nachrichten und Direktnachrichten empfangen und senden
 - Roomserver: Passwort-Anmeldung, Lese-/Schreibberechtigungen, eigene Verläufe mit Absenderkennung und bestätigtem Beitragsversand
@@ -38,7 +38,11 @@ Im Netzmonitor werden gleiche Funkpakete anhand von Pakettyp, Version und vollst
 
 Unter **Device → Kontakte verwalten** öffnest du die Kontaktliste. Zum Hinzufügen brauchst du einen Namen (maximal 31 UTF-8-Bytes), den Gerätetyp (Chat, Repeater, Roomserver oder Sensor) und den vollständigen öffentlichen Schlüssel (64 Hex-Zeichen). Vorhandene Schlüssel werden abgewiesen, damit ein bestehender Kontakt nicht versehentlich überschrieben wird.
 
-Die durchsuchbare Liste zeigt alle gespeicherten Gerätetypen und bietet **Löschen** an. Beide Aktionen benötigen eine Verbindung zum Companion und prüfen das Ergebnis durch erneutes Auslesen. Ein laufender Nachrichtenversand oder eine Roomserver-Anmeldung muss vor dem Löschen abgeschlossen sein. Nachrichtenverläufe und Fundliste bleiben erhalten; nach erneutem Hinzufügen desselben Schlüssels ist der Verlauf wieder erreichbar. Die Auto-Add-Einstellung des Companions kann Kontakte bei späteren ADVERTs erneut hinzufügen.
+Die durchsuchbare Liste zeigt alle gespeicherten Gerätetypen. Mit **☆ / ★** setzt oder entfernst du die Favoritenmarkierung im Companion. **Löschen** entfernt einen Kontakt aus dem Companion. Änderungen benötigen eine Verbindung und werden durch erneutes Auslesen geprüft. Ein laufender Nachrichtenversand oder eine Roomserver-Anmeldung muss vor dem Löschen abgeschlossen sein. Nachrichtenverläufe und Fundliste bleiben erhalten. Nach erneutem Hinzufügen desselben Schlüssels ist der Verlauf wieder erreichbar.
+
+Unter **Automatische Kontaktübernahme aus Adverts** stellst du ein, welche neuen Kontakte der Companion selbstständig übernimmt. Du kannst alle Typen zulassen oder Chat, Repeater, Roomserver und Sensor einzeln auswählen. Eine leere Typauswahl bei ausgeschaltetem „Alle Kontakttypen übernehmen“ deaktiviert die Übernahme. Beim Hop-Limit bedeutet ein leeres Feld **unbegrenzt**, **0** steht für direkt empfangene Adverts, **1–63** für die tatsächliche maximale Zahl an Weiterleitungen. Das Hop-Limit setzt bei der offiziellen Firmware Companion v1.14.0 oder neuer voraus.
+
+Mit **Bei vollem Kontaktbuch den ältesten Nicht-Favoriten ersetzen** erlaubst du dem Companion, Platz für neue Kontakte zu schaffen. Favoriten sind vor diesem automatischen Ersetzen geschützt und können weiterhin manuell gelöscht werden. Die Einstellungen gelten auch bei getrenntem Web-Terminal. **Vom Companion neu laden** liest das Kontaktbuch und die Einstellungen erneut ein.
 
 ## Geräte entdecken
 
