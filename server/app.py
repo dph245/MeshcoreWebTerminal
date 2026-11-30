@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
@@ -299,6 +299,41 @@ class Store:
     def get_meta(self, key, default):
         row = self.db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
+
+    def terminal_settings(self):
+        return self.get_meta("terminal_settings", {"revision": 0, "read": {}, "opened": {}})
+
+    def update_terminal_settings(self, changes, legacy):
+        current = self.terminal_settings()
+        saved = {**current, "read": dict(current["read"]), "opened": dict(current["opened"])}
+        for name in ("theme", "sort"):
+            if name in changes:
+                saved[name] = changes[name]
+            elif name in legacy:
+                saved.setdefault(name, legacy[name])
+        for updates in (legacy, changes):
+            for name in ("read", "opened"):
+                for key, value in updates.get(name, {}).items():
+                    if value > saved[name].get(key, 0):
+                        if name == "read" and not self.has_incoming_message(key, value):
+                            continue
+                        saved[name][key] = value
+        if saved != current:
+            saved["revision"] += 1
+            self.set_meta("terminal_settings", saved)
+        return saved
+
+    def has_incoming_message(self, key, message_id):
+        try:
+            _, _, kind, target, _ = json.loads(key)
+        except (TypeError, ValueError):
+            return False
+        if kind not in ("channel", "dm", "room") or not isinstance(target, str):
+            return False
+        return self.db.execute(
+            "SELECT 1 FROM messages WHERE id=? AND kind=? AND target=? AND direction='in'",
+            (message_id, kind, target if kind == "channel" else target[:12]),
+        ).fetchone() is not None
 
 
 class Bridge:
@@ -1030,8 +1065,8 @@ class Bridge:
             else:
                 if not self.scope_supported:
                     raise HTTPException(409, "Standard-Scope konnte von dieser Firmware nicht gelesen werden.")
-                # meshcore 2.3.14 pads by character count and cannot clear the default
-                # correctly. Encode the documented 31-byte name field ourselves.
+                # The firmware expects a 31-byte name field when setting a scope.
+                # To clear the scope, it expects only the command byte.
                 name = "" if scope == "*" else scope
                 encoded = name.encode("utf-8")
                 frame = bytes([CommandType.SET_DEFAULT_FLOOD_SCOPE.value])
@@ -1615,6 +1650,19 @@ class MultiAcksInput(BaseModel):
     enabled: bool = Field(strict=True)
 
 
+class TerminalSettingsChanges(BaseModel):
+    theme: Literal["dark-green", "dark-blue", "light"] | None = None
+    sort: Literal["abc", "recent"] | None = None
+    read: dict[Annotated[str, Field(min_length=1, max_length=512)],
+               Annotated[int, Field(strict=True, ge=1, le=2**53-1)]] = Field(default_factory=dict)
+    opened: dict[Annotated[str, Field(min_length=1, max_length=512)],
+                 Annotated[int, Field(strict=True, ge=1, le=2**53-1)]] = Field(default_factory=dict)
+
+
+class TerminalSettingsInput(TerminalSettingsChanges):
+    legacy: TerminalSettingsChanges | None = None
+
+
 def normalize_channel(value):
     value = value.strip()
     if not value.startswith("#"):
@@ -1670,6 +1718,20 @@ def create_app(db_path=None, autoconnect=None):
     @app.get("/api/state")
     async def state(request: Request):
         return request.app.state.bridge.snapshot()
+
+    @app.get("/api/terminal-settings")
+    async def terminal_settings(request: Request):
+        return JSONResponse(request.app.state.bridge.store.terminal_settings(),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/terminal-settings")
+    async def save_terminal_settings(request: Request, setting: TerminalSettingsInput):
+        bridge = request.app.state.bridge
+        changes = setting.model_dump(exclude={"legacy"}, exclude_none=True)
+        legacy = setting.legacy.model_dump(exclude_none=True) if setting.legacy else {}
+        saved = bridge.store.update_terminal_settings(changes, legacy)
+        bridge.emit("terminal-settings", {"revision": saved["revision"]})
+        return saved
 
     @app.post("/api/connect")
     async def connect(request: Request):
@@ -1824,8 +1886,11 @@ def create_app(db_path=None, autoconnect=None):
 
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     @app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)
-    async def index():
+    async def index(request: Request):
         html = (static_dir / "index.html").read_text(encoding="utf-8")
+        theme = request.app.state.bridge.store.terminal_settings().get("theme")
+        if theme in ("dark-blue", "light"):
+            html = html.replace('data-theme="dark-green"', f'data-theme="{theme}"', 1)
         for asset in static_dir.iterdir():
             if asset.is_file() and asset.suffix in {".js", ".css", ".svg"}:
                 version = hashlib.sha256(asset.read_bytes()).hexdigest()[:16]

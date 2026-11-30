@@ -95,7 +95,7 @@ Unter **Device → Companion und Einstellungen** lässt sich der **Standard-Scop
 
 Im **Terminal direkt im Kopf des geöffneten Channels** stehen für dessen Scope **Companion-Standard**, **Ohne Scope** und **Eigene Region** zur Auswahl. Mit „Speichern“ wird die Auswahl lokal in SQLite hinterlegt und von allen Browsern geteilt. Beim Senden wird der Channel-Scope gesetzt und anschließend zurückgesetzt, damit er nicht auf andere Channels oder DMs übergreift. Wenn die Rücksetzung nicht bestätigt wird, blockiert die Anwendung weitere Sendungen bis zur Neuverbindung. Empfangene Nachrichten werden durch diese Auswahl nicht gefiltert. Die Bedienfelder hängen von den Firmware-Fähigkeiten ab; unbekannte Standard-Scope-Werte werden als nicht verfügbar angezeigt.
 
-Die Protokollrahmen folgen der [Companion-Firmware](https://github.com/meshcore-dev/MeshCore/blob/main/examples/companion_radio/MyMesh.cpp). Der Adapter behandelt UTF-8-Padding und das Löschen des Standard-Scopes selbst, da `meshcore` 2.3.14 diese Fälle nicht korrekt kodiert.
+Die Protokollrahmen folgen der [Companion-Firmware](https://github.com/meshcore-dev/MeshCore/blob/main/examples/companion_radio/MyMesh.cpp). Der Adapter kodiert den Standard-Scope mit einem 31-Byte-Namensfeld und löscht ihn mit einem einzelnen Befehlsbyte.
 
 - Über „Channels verwalten“ lassen sich Hashtag-Channels hinzufügen und vom Companion entfernen. Namen erhalten automatisch ein führendes `#`, bleiben ansonsten einschließlich Groß-/Kleinschreibung erhalten und dürfen maximal 31 UTF-8-Bytes umfassen. Der Schlüssel wird gemäß MeshCore aus den ersten 16 Bytes von SHA-256 des vollständigen Namens abgeleitet. Belegte Plätze werden nicht überschrieben; beim Entfernen werden Name und Schlüssel auf dem Companion geleert. Jede Änderung wird zurückgelesen. Private Channels und Kontakt-Import sind nicht Bestandteil dieser Verwaltung.
 - Beim Entfernen oder erkannten Austausch eines Channels wird dessen lokaler Verlauf in SQLite archiviert und die lokale Scope-Auswahl entfernt. Archivierte Nachrichten werden nicht im Verlauf eines neu belegten Channel-Platzes angezeigt; eine Archivansicht gibt es noch nicht. Tests der Verwaltung verwenden ausschließlich simulierte Companion-Schreibvorgänge.
@@ -124,8 +124,11 @@ Kanäle, Direktnachrichten und Roomserver zeigen bei ungelesenen eingehenden
 Nachrichten einen roten Punkt. Beim Lesen am Ende des geöffneten Verlaufs
 verschwindet er; Hintergrund-Tabs markieren Nachrichten nicht als gelesen.
 Die Sortierung in der Seitenleiste bietet **ABC** und **Zuletzt benutzt**
-(Öffnen oder letzte Nachricht). Lesestand, letzte Öffnung und Sortierauswahl
-werden pro Browser gespeichert und bleiben beim Neuladen erhalten.
+(Öffnen oder letzte Nachricht). Theme, Sortierauswahl, Lesestand und letzte
+Chatöffnung liegen in der SQLite-Datenbank und gelten für alle Browser dieses
+Terminals. Beim ersten Laden mit einer älteren Browser-Konfiguration werden
+vorhandene Einstellungen übernommen. Bereits gespeicherte Theme- und
+Sortierwerte haben Vorrang.
 
 ## Tests
 

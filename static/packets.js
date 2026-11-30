@@ -19,10 +19,8 @@ function packetLastHop(event) {
   return p.path.slice(-size*2).toLowerCase();
 }
 
-function receivedScopeLabel(p, radio) {
-  if(!radio)return 'Nicht übermittelt · nur im Funkpaket verfügbar';
-  const scope=p.received_scope;
-  if(scope?.status==='unscoped'||[1,2].includes(p.route_type))return 'Ohne Scope';
+function receivedScopeLabel(scope) {
+  if(scope?.status==='unscoped')return 'Ohne Scope';
   if(scope?.status==='scoped'){
     const names=scope.candidates||[];
     if(names.length===1)return `${names[0]} (Code stimmt überein)`;
@@ -52,8 +50,10 @@ function describePacket(event) {
   add('Pakettyp',type);
   if(radio)add('Routing',packetRoutes[p.route_type]||'Nicht verfügbar');
   const channelMessage=(radio&&p.payload_type===5)||event.type==='CHANNEL_MSG_RECV';
-  const scopeLabel=channelMessage?receivedScopeLabel(p,radio):null;
+  let scopeLabel=null;
   if(channelMessage){
+    const scope=[1,2].includes(p.route_type)?{status:'unscoped'}:p.received_scope;
+    scopeLabel=radio?receivedScopeLabel(scope):'Nicht übermittelt · nur im Funkpaket verfügbar';
     add('Scope des Absenders',scopeLabel);
     add('Scope-Transportcode',p.received_scope?.code);
     if(p.received_scope?.candidates?.length)add('Scope-Zuordnung','Abgleich mit bekannten Scope-Namen; der 16-Bit-Code kann mehrdeutig sein.');

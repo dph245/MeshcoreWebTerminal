@@ -215,9 +215,9 @@ with sync_playwright() as p:
     choose_conversation(page, 'contacts')
     expect(page.locator('#channel-scope-form')).to_be_hidden()
     expect(page.locator('.message-path')).to_have_text([
-        'Pfad: ab0012 → cd0034 → Du',
+        'Pfad: ab0012 → cd0034 → Du · 2 Hops',
         'Pfad: nicht übermittelt (Direct-Routing)',
-        'Pfad: direkt empfangen',
+        'Pfad: direkt empfangen · 0 Hops',
         'Pfad: nicht verfügbar'])
     page.set_viewport_size({'width':390,'height':844})
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), 'Chat path mobile overflow'

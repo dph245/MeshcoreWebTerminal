@@ -11,6 +11,7 @@ state = dict(status='connected', host='test', port=5000, events=[], info={}, dev
              contacts={ZOE: dict(type=1, adv_name='Zoe'), ALICE: dict(type=1, adv_name='Alice')},
              conversations=[])
 messages = []
+preferences = dict(revision=0, read={}, opened={})
 
 with sync_playwright() as p:
     browser = p.chromium.launch(executable_path='/usr/bin/chromium', headless=True)
@@ -24,16 +25,31 @@ with sync_playwright() as p:
             query = parse_qs(url.query)
             r.fulfill(json=[m for m in messages if m['kind'] == query['kind'][0]
                             and m['target'] == query['target'][0][:12]])
+        elif url.path == '/api/terminal-settings':
+            if r.request.method == 'POST':
+                changes = r.request.post_data_json
+                legacy = changes.get('legacy', {})
+                for name in ('theme', 'sort'):
+                    if name in legacy:
+                        preferences.setdefault(name, legacy[name])
+                    if name in changes:
+                        preferences[name] = changes[name]
+                for source in (legacy, changes):
+                    for name in ('read', 'opened'):
+                        preferences[name].update(source.get(name, {}))
+                preferences['revision'] += 1
+            r.fulfill(json=preferences)
         elif url.path.startswith('/api/'):
             r.fulfill(json=state)
         else:
             r.fulfill(path=STATIC / (url.path.lstrip('/') or 'index.html'))
 
-    page.route('**/*', route)
-    page.add_init_script('''window.EventSource=class {
-      constructor(){this.listeners={};window.testStream=this;}
+    stream_stub = '''window.EventSource=class {
+      constructor(){this.listeners={};window.testStream=this;queueMicrotask(()=>this.listeners.open?.());}
       addEventListener(name,callback){this.listeners[name]=callback;}
-    };''')
+    };'''
+    page.route('**/*', route)
+    page.add_init_script(stream_stub)
 
     def refresh():
         page.evaluate('(data)=>testStream.listeners.state({data:JSON.stringify(data)})', state)
@@ -53,7 +69,14 @@ with sync_playwright() as p:
                       dict(conversations=state['conversations']))
 
     page.goto('http://mesh.test/')
+    page.evaluate("""() => {
+        localStorage.setItem('meshcore-theme','light');
+        localStorage.setItem('meshcore-navigation-v1','{"sort":"abc"}');
+    }""")
+    page.reload()
     refresh()
+    expect(page.locator('html')).to_have_attribute('data-theme', 'light')
+    page.wait_for_function("localStorage.getItem('meshcore-theme')===null")
     expect(page.locator('#conversation-kind option')).to_have_text(['Channels', 'Direktnachrichten', 'Roomserver'])
     expect(page.locator('#channels')).to_be_visible()
     expect(page.locator('#contacts')).to_be_hidden()
@@ -84,6 +107,30 @@ with sync_playwright() as p:
     expect(page.locator('#contacts button[data-unread]')).to_have_count(1)
     page.evaluate("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))")
     expect(page.locator('#contacts button[data-unread]')).to_have_count(0)
+    page.locator('#device-nav').click()
+    page.locator('#companion-settings-nav').click()
+    page.locator('#theme-select').select_option('dark-blue')
+    page.wait_for_function("""async () => {
+        const saved=await (await fetch('/api/terminal-settings')).json();
+        return saved.theme==='dark-blue' && Math.max(...Object.values(saved.read))===5;
+    }""")
+    other = browser.new_page()
+    other.route('**/*', route)
+    other.add_init_script(stream_stub)
+    other.goto('http://mesh.test/')
+    other.evaluate('(data)=>testStream.listeners.state({data:JSON.stringify(data)})', state)
+    expect(other.locator('html')).to_have_attribute('data-theme', 'dark-blue')
+    expect(other.locator('#conversation-sort')).to_have_value('recent')
+    expect(other.locator('#contacts button')).to_have_text(['Zoe', 'Alice'])
+    expect(other.locator('#channels button[data-unread]')).to_have_count(1)
+    expect(other.locator('#contacts button[data-unread]')).to_have_count(0)
+    with page.expect_response(lambda response: response.url.endswith('/api/terminal-settings') and
+                              response.request.method == 'POST') as updated:
+        page.locator('#theme-select').select_option('light')
+    other.evaluate('(revision)=>testStream.listeners["terminal-settings"]({data:JSON.stringify({revision})})',
+                   updated.value.json()['revision'])
+    expect(other.locator('html')).to_have_attribute('data-theme', 'light')
+    other.close()
     page.reload()
     refresh()
     expect(page.locator('#conversation-sort')).to_have_value('recent')

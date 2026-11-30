@@ -18,8 +18,9 @@ const statusNames = {offline:'Offline', connecting:'Verbinde …', connected:'Ve
 const eventNames = {AUTH_LOGIN:'Anmeldung',DISCOVER_RESPONSE:'DISCOVER-Antwort', DISCOVER_SENT:'DISCOVER gesendet', RX_LOG_DATA:'Funkpaket', RAW_DATA:'Rohdaten', ADVERTISEMENT:'Advertisement', NEW_CONTACT:'Neuer Kontakt', PATH_UPDATE:'Route aktualisiert', ACK:'Bestätigung', MESSAGE_SENT:'Nachricht gesendet', CHANNEL_MSG_RECV:'Channel-Nachricht', CONTACT_MSG_RECV:'Direktnachricht', CONNECTED:'Verbunden', CONNECTION_ERROR:'Verbindungsfehler', TRACE_DATA:'Route / Trace'};
 function node(tag, className, text) { const el = document.createElement(tag); if(className) el.className=className; if(text!==undefined) el.textContent=text; return el; }
 function error(message) { $('error').textContent=message || ''; $('error').hidden=!message; }
-async function api(path, body) {
-  const response=await fetch(path, body===undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json','X-Meshcore-Client':'web'},body:JSON.stringify(body)});
+async function api(path, body, keepalive=false) {
+  const payload=body===undefined?undefined:JSON.stringify(body);
+  const response=await fetch(path, payload===undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json','X-Meshcore-Client':'web'},body:payload,keepalive:keepalive&&payload.length<16000});
   const result=await response.json();
   if(!response.ok) throw new Error(typeof result.detail==='string'?result.detail:'Die Anfrage konnte nicht verarbeitet werden.');
   return result;
@@ -33,16 +34,97 @@ function roomAuthor(key) {
 
 function keyFor(s) {return s ? `${s.kind}:${s.target}` : '';}
 const navigationStorageKey='meshcore-navigation-v1';
-let navigation={sort:'abc',read:{},opened:{}};
-try {
-  const saved=JSON.parse(localStorage.getItem(navigationStorageKey));
-  if(saved && typeof saved==='object') navigation={
-    sort:saved.sort==='recent'?'recent':'abc',
-    read:saved.read&&typeof saved.read==='object'?saved.read:{},
-    opened:saved.opened&&typeof saved.opened==='object'?saved.opened:{}
-  };
-} catch {} // Storage may be unavailable; navigation still works for this session.
-function saveNavigation() {try {localStorage.setItem(navigationStorageKey,JSON.stringify(navigation));} catch {}}
+const themeStorageKey='meshcore-theme';
+const terminalDefaults={theme:document.documentElement.dataset.theme,sort:'abc',read:{},opened:{}};
+let navigation=terminalDefaults, savedTerminalSettings=null, pendingTerminalSettings={}, savingTerminalSettings=null;
+
+function legacyTerminalSettings() {
+  const legacy={};
+  try {
+    const theme=localStorage.getItem(themeStorageKey);
+    if(['dark-green','dark-blue','light'].includes(theme))legacy.theme=theme;
+    const saved=JSON.parse(localStorage.getItem(navigationStorageKey));
+    if(['abc','recent'].includes(saved?.sort))legacy.sort=saved.sort;
+    for(const name of ['read','opened']) {
+      const entries=Object.entries(saved?.[name]||{}).filter(([key,value])=>
+        key.length>0&&key.length<=512&&Number.isSafeInteger(value)&&value>0);
+      if(entries.length)legacy[name]=Object.fromEntries(entries);
+    }
+  } catch {} // Storage may be unavailable.
+  return Object.keys(legacy).length?legacy:null;
+}
+
+function mergeTerminalSettings(base, changes) {
+  const merged={...base,...changes};
+  for(const name of ['read','opened']) {
+    merged[name]={...base[name]};
+    for(const [key,value] of Object.entries(changes[name]||{})) {
+      if(value>(merged[name][key]||0))merged[name][key]=value;
+    }
+  }
+  return merged;
+}
+
+function renderTerminalSettings() {
+  const legacy=savingTerminalSettings?.legacy||pendingTerminalSettings.legacy||{};
+  const base=mergeTerminalSettings(legacy,savedTerminalSettings||{});
+  navigation=mergeTerminalSettings(mergeTerminalSettings({...terminalDefaults,...base},
+    savingTerminalSettings||{}),pendingTerminalSettings);
+  applyTheme(navigation.theme);
+  $('conversation-sort').value=navigation.sort;
+  renderNav();
+}
+
+function applyTerminalSettings(saved) {
+  if(!Number.isSafeInteger(saved.revision))throw new Error('Ungültige Terminal-Einstellungen.');
+  if(saved.revision<(savedTerminalSettings?.revision||0))return;
+  if(!savedTerminalSettings) {
+    const legacy=legacyTerminalSettings();
+    if(legacy)pendingTerminalSettings.legacy=legacy;
+  }
+  savedTerminalSettings=saved;
+  renderTerminalSettings();
+}
+
+async function loadTerminalSettings() {
+  try {
+    applyTerminalSettings(await api('/api/terminal-settings'));
+    flushTerminalSettings();
+  } catch {} // The event stream reloads the settings when it reconnects.
+}
+
+async function flushTerminalSettings() {
+  if(!savedTerminalSettings||savingTerminalSettings||!Object.keys(pendingTerminalSettings).length)return;
+  // Only one write can be in flight, so a slow response cannot reorder this browser's edits.
+  const changes=savingTerminalSettings=pendingTerminalSettings;
+  pendingTerminalSettings={};
+  const failure='Die Terminal-Einstellungen konnten nicht gespeichert werden.';
+  let saved=false;
+  try {
+    applyTerminalSettings(await api('/api/terminal-settings',changes,!changes.legacy));
+    if(changes.legacy) {
+      try {
+        localStorage.removeItem(themeStorageKey);
+        localStorage.removeItem(navigationStorageKey);
+      } catch {}
+    }
+    if($('error').textContent===failure)error(null);
+    saved=true;
+  } catch {
+    pendingTerminalSettings=mergeTerminalSettings(changes,pendingTerminalSettings);
+    error(failure);
+  } finally {
+    savingTerminalSettings=null;
+    renderTerminalSettings();
+  }
+  if(saved)flushTerminalSettings();
+}
+
+function saveTerminalSettings(changes) {
+  pendingTerminalSettings=mergeTerminalSettings(pendingTerminalSettings,changes);
+  renderTerminalSettings();
+  flushTerminalSettings();
+}
 function navigationKey(s) {
   return JSON.stringify([state.host,state.port,s.kind,s.target,s.kind==='channel'?s.name:null]);
 }
@@ -66,10 +148,12 @@ function markVisibleRead() {
   if(activeTab!=='terminal'||!selection||document.visibilityState!=='visible'||list.scrollHeight-list.scrollTop-list.clientHeight>=120)return;
   const latest=Math.max(0,...messageRows.filter(m=>m.direction==='in').map(m=>m.id));
   const key=navigationKey(selection);
-  if(latest>(Number(navigation.read[key])||0)) {navigation.read[key]=latest;saveNavigation();renderNav();}
+  if(latest>(navigation.read[key]||0))saveTerminalSettings({read:{[key]:latest}});
 }
 $('conversation-sort').value=navigation.sort;
-$('conversation-sort').onchange=()=>{navigation.sort=$('conversation-sort').value;saveNavigation();renderNav();};
+$('conversation-sort').onchange=()=>saveTerminalSettings({sort:$('conversation-sort').value});
+$('theme-select').value=navigation.theme;
+$('theme-select').onchange=()=>saveTerminalSettings({theme:$('theme-select').value});
 $('messages').addEventListener('scroll',markVisibleRead);
 document.addEventListener('visibilitychange',markVisibleRead);
 function showConversationKind() {
@@ -557,7 +641,7 @@ async function openChat(s) {
   $('chat-options-toggle').setAttribute('aria-expanded','false');
   $('chat-options-toggle').hidden=!['channel','room'].includes(s.kind);
   $('chat-options-toggle').textContent=s.kind==='room'?'Anmeldung':'Scope';
-  navigation.opened[navigationKey(s)]=Date.now();saveNavigation();
+  saveTerminalSettings({opened:{[navigationKey(s)]:Date.now()}});
   $('channel-scope-feedback').textContent='';renderScopes();
   $('room-password').value='';renderRoom();
   showTab('terminal');
@@ -578,12 +662,13 @@ function messagePathLabel(message) {
   const reception=message.reception;
   if(reception?.routing==='direct')return 'Pfad: nicht übermittelt (Direct-Routing)';
   if(reception?.routing!=='flood'||!Number.isInteger(reception.hops)||reception.hops<0||reception.hops>63)return 'Pfad: nicht verfügbar';
-  if(reception.hops===0)return 'Pfad: direkt empfangen';
+  const hops=`${reception.hops} ${reception.hops===1?'Hop':'Hops'}`;
+  if(reception.hops===0)return `Pfad: direkt empfangen · ${hops}`;
   const path=reception.path;
   if(Array.isArray(path)&&path.length===reception.hops&&path.every(hash=>typeof hash==='string'&&/^(?:[0-9a-f]{2}){1,3}$/i.test(hash))) {
-    return `Pfad: ${path.map(hash=>hopName(hash.toLowerCase())).join(' → ')} → Du`;
+    return `Pfad: ${path.map(hash=>hopName(hash.toLowerCase())).join(' → ')} → Du · ${hops}`;
   }
-  return `Pfad: ${reception.hops} ${reception.hops===1?'Hop':'Hops'} · Knotenfolge nicht übermittelt`;
+  return `Pfad: ${hops} · Knotenfolge nicht übermittelt`;
 }
 
 async function loadMessages(before=null) {
@@ -642,6 +727,9 @@ async function loadMessages(before=null) {
         route.append(node('summary','',messagePathLabel(message)),node('p','',`Vor Versand zurückgelesen: ${JSON.parse(message.tx_path).join(' → ')} · Tatsächlich gesendete Hopfolge nicht übermittelt.`));
         wrap.append(route);
       } else wrap.append(node('div','message-path',messagePathLabel(message)));
+      if(message.direction==='in'&&selection.kind==='channel'&&message.reception?.scope) {
+        wrap.append(node('div','message-scope',`Scope: ${receivedScopeLabel(message.reception.scope)}`));
+      }
       fragment.append(wrap);
     }
     list.append(fragment);
@@ -888,6 +976,10 @@ $('composer').onsubmit=async e=>{
   catch(e){error(e.message);}finally{sending=false;updateComposer();}
 };
 const stream=new EventSource('/api/events');
+stream.addEventListener('open',loadTerminalSettings);
+stream.addEventListener('terminal-settings',e=>{
+  if(JSON.parse(e.data).revision>(savedTerminalSettings?.revision??-1))loadTerminalSettings();
+});
 stream.addEventListener('state',e=>{const wasOnline=backendOnline;applyState(JSON.parse(e.data));if(selection&&!wasOnline)loadMessages();});
 stream.addEventListener('radio',e=>{
   const event=JSON.parse(e.data), hash=packetLastHop(event), p=event.payload||{};

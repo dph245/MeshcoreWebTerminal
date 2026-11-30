@@ -142,11 +142,15 @@ with sync_playwright() as p:
     ]
     page.evaluate("openChat({kind:'channel',target:'0',name:'Public'})")
     expect(page.locator('.message')).to_have_count(3)
-    expect(page.locator('.message-scope')).to_have_count(0)
+    scopes = page.locator('.message.in .message-path + .message-scope')
+    expect(scopes).to_have_text(['Scope: #berlin (Code stimmt überein)', 'Scope: Ohne Scope'])
     expect(page.locator('.message-path')).to_have_text([
-        'Pfad: Dach (ab) → Du', 'Pfad: direkt empfangen', 'Pfad: nicht verfügbar'])
+        'Pfad: Dach (ab) → Du · 1 Hop', 'Pfad: direkt empfangen · 0 Hops', 'Pfad: nicht verfügbar'])
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.screenshot(path='/tmp/mesh-chat-scopes.png', full_page=True)
+    messages[-1]['reception'] = {'scope': {'status':'scoped','candidates':[]}}
+    page.evaluate("(data)=>testStream.listeners.message({data:JSON.stringify(data)})", {'received_scope': True})
+    expect(scopes.last).to_have_text('Scope: Scope vorhanden · Name unbekannt')
     page.evaluate("openChat({kind:'dm',target:'ab',name:'Dach'})")
     expect(page.locator('.message-scope')).to_have_count(0)
     messages[:] = [
@@ -162,7 +166,7 @@ with sync_playwright() as p:
     expect(page.locator('.message-path')).to_have_text([
         'Pfad: nicht übermittelt (Direct-Routing)',
         'Pfad: 2 Hops · Knotenfolge nicht übermittelt',
-        'Pfad: Dach (ab) → cd → abcdef → Du',
+        'Pfad: Dach (ab) → cd → abcdef → Du · 3 Hops',
         'Pfad: nicht übermittelt'])
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.locator('#monitor-nav').click()

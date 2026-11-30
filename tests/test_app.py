@@ -492,6 +492,42 @@ def test_api_offline_and_write_protection(tmp_path):
         assert client.options('/api/messages', headers={'Origin': 'https://example.com', 'Access-Control-Request-Headers': 'X-Meshcore-Client'}).headers.get('access-control-allow-origin') is None
 
 
+def test_terminal_settings_migrate_and_survive_restart(tmp_path):
+    import json
+
+    path = str(tmp_path / 'terminal.db')
+    url = '/api/terminal-settings'
+    headers = {'X-Meshcore-Client': 'web'}
+    channel = json.dumps(['192.168.88.14', 5000, 'channel', '0', '#private'])
+    dm = json.dumps(['192.168.88.14', 5000, 'dm', KEY, None])
+    with TestClient(create_app(path, autoconnect=False)) as client:
+        store = client.app.state.bridge.store
+        first = store.save('channel', '0', 'in', 'Moin', 1, 'received')
+        latest = store.save('channel', '0', 'in', 'Hallo', 2, 'received')
+        direct = store.save('dm', KEY[:12], 'in', 'Test', 3, 'received')
+        assert client.post(url, json={'theme': 'light'}).status_code == 403
+        assert client.post(url, headers=headers, json={'theme': 'unknown'}).status_code == 422
+        assert client.get(url).json() == {'revision': 0, 'read': {}, 'opened': {}}
+        imported = client.post(url, headers=headers, json={'legacy': {
+            'theme': 'light', 'sort': 'recent', 'read': {channel: first}, 'opened': {channel: 3000}
+        }}).json()
+        assert imported['read'] == {channel: first}
+        assert 'data-theme="light"' in client.get('/').text
+        updated = client.post(url, headers=headers, json={'read': {channel: latest, dm: direct}}).json()
+        stale = client.post(url, headers=headers, json={'legacy': {
+            'theme': 'dark-blue', 'sort': 'abc', 'read': {channel: first, dm: direct + 1}, 'opened': {channel: 2000}
+        }}).json()
+        assert stale == updated
+        assert updated['read'] == {channel: latest, dm: direct}
+        assert updated['opened'] == {channel: 3000}
+        assert updated['theme'] == 'light' and updated['sort'] == 'recent'
+
+    with TestClient(create_app(path, autoconnect=False)) as client:
+        assert client.get(url).json() == updated
+        assert client.get(url).headers['cache-control'] == 'no-store'
+        assert 'data-theme="light"' in client.get('/').text
+
+
 def test_default_scope_frame_unicode_and_clear(bridge):
     import hashlib
     async def scenario():
