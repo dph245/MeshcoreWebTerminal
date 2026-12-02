@@ -635,7 +635,8 @@ def test_old_database_migration_and_reception_persistence(tmp_path):
     store.db.close()
 
 
-def test_channel_path_from_real_protocol_parser(bridge):
+@pytest.mark.parametrize('relay_before_message', [False, True])
+def test_channel_path_from_real_protocol_parser(bridge, relay_before_message):
     from Crypto.Cipher import AES
     from Crypto.Hash import SHA256, HMAC
     from meshcore.reader import MessageReader
@@ -654,12 +655,64 @@ def test_channel_path_from_real_protocol_parser(bridge):
         # Flood group text, two 3-byte hop hashes, then encrypted payload.
         packet = b'\x15\x82' + bytes.fromhex('ab0012cd0034') + chan_hash + mac + cipher
         await reader.handle_rx(bytearray(b'\x88\x10\x9c' + packet))
+        if relay_before_message:
+            bridge.channel_hashes = {'0': chan_hash.hex()}
+            bridge.channel_names = {'0': 'Public'}
+            await bridge.on_event(dispatcher.dispatch.call_args.args[0])
+            relay = b'\x15\x83' + bytes.fromhex('ab0012cd0034ef0056') + chan_hash + mac + cipher
+            await reader.handle_rx(bytearray(b'\x88\x10\x9c' + relay))
+            await bridge.on_event(dispatcher.dispatch.call_args.args[0])
         await reader.handle_rx(bytearray(b'\x11\x10\x00\x00\x00\x82\x00' + timestamp + text))
         event = dispatcher.dispatch.call_args.args[0]
         assert event.type == EventType.CHANNEL_MSG_RECV
+        if relay_before_message:
+            assert public(event.payload)['path'] == 'ab0012cd0034ef0056'
         await bridge.on_event(event)
         reception = bridge.store.history('channel', '0')[0]['reception']
-        assert reception == {'routing': 'flood', 'hops': 2, 'path': ['ab0012', 'cd0034']}
+        assert reception['routing'] == 'flood'
+        assert reception['hops'] == 2
+        assert reception['path'] == ['ab0012', 'cd0034']
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('packet_first', [True, False])
+def test_missing_channel_path_is_recovered_from_matching_radio_log(bridge, packet_first):
+    async def scenario():
+        bridge.channel_hashes = {'0': 'ab'}
+        bridge.channel_names = {'0': 'Public'}
+        bridge.default_scope = '#berlin'
+        packet = echo_event(123, 'aa0001bb0002cc0003', route_type=0,
+                            transport_code='fa230000', pkt_payload='aabbcc00112233445566778899')
+        # A relay with a different hop count can be the SDK's latest match.
+        relay = echo_event(123, 'aa0001bb0002cc0003dd0004')
+        message = Event(EventType.CHANNEL_MSG_RECV, {
+            'channel_idx': 0, 'sender_timestamp': 123, 'text': 'Mein Radio: Moin',
+            'path_len': 3, 'path_hash_mode': 2, 'path': relay.payload['path'],
+        })
+        if packet_first:
+            await bridge.on_event(packet)
+            await bridge.on_event(relay)
+            await bridge.on_event(message)
+        else:
+            await bridge.on_event(message)
+            await bridge.on_event(relay)
+            for wrong in (
+                echo_event(123, 'aabbcc', path_len=3, path_hash_size=1),
+                echo_event(123, 'xx0001bb0002cc0003'),
+                echo_event(123, 'ee0001bb0002cc0003', route_type=2),
+                echo_event(123, 'ee0001bb0002cc0003', chan_name='#other'),
+            ):
+                await bridge.on_event(wrong)
+            assert bridge.store.history('channel', '0')[0]['reception']['path'] is None
+            listener = asyncio.Queue()
+            bridge.listeners.add(listener)
+            await bridge.on_event(packet)
+            assert listener.get_nowait()['event'] == 'message'
+        await bridge.on_event(echo_event(123, 'ee0001ff0002cc0003'))
+        item = bridge.store.history('channel', '0')[0]
+        assert item['reception']['path'] == ['aa0001', 'bb0002', 'cc0003']
+        assert item['reception']['hops'] == 3
+        assert item['reception']['scope']['status'] == ('scoped' if packet_first else 'unscoped')
     asyncio.run(scenario())
 
 
@@ -974,7 +1027,7 @@ def test_chat_scope_survives_restart(tmp_path):
     store.save('channel', '0', 'in', 'Radio: Hallo', 123, 'received',
                reception={'routing':'flood','hops':1,'path':['ab']}, echo_key='packet-key')
     scope = {'status':'scoped','code':'0x1234','candidates':[]}
-    assert store.record_received_scope('packet-key', scope)
+    assert store.record_channel_reception('packet-key', scope)
     store.db.close()
     store = Store(path)
     assert store.history('channel', '0')[0]['reception']['scope'] == scope

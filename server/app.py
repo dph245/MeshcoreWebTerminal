@@ -56,6 +56,15 @@ def public(value):
     return str(value)
 
 
+def hop_hashes(raw, count, size):
+    if (type(count) is int and 1 <= count <= 63 and type(size) is int and 1 <= size <= 3
+            and isinstance(raw, str) and len(raw) == count * size * 2
+            and all(c in "0123456789abcdefABCDEF" for c in raw)):
+        width = size * 2
+        return [raw[i:i + width].lower() for i in range(0, len(raw), width)]
+    return None
+
+
 def receive_path(payload):
     """Preserve only receive metadata; contact out_path is never an RX route."""
     count = payload.get("path_len")
@@ -65,12 +74,9 @@ def receive_path(payload):
     if not isinstance(count, int) or not 0 <= count <= 63:
         return {"routing": "unknown", "hops": None, "path": None}
     result = {"routing": "flood", "hops": count, "path": [] if count == 0 else None}
-    raw = payload.get("path")
     mode = payload.get("path_hash_mode")
-    if isinstance(raw, str) and isinstance(mode, int) and 0 <= mode <= 2:
-        width = (mode + 1) * 2
-        if len(raw) == count * width and all(c in "0123456789abcdefABCDEF" for c in raw):
-            result["path"] = [raw[i:i + width].lower() for i in range(0, len(raw), width)]
+    if path := hop_hashes(payload.get("path"), count, mode + 1 if type(mode) is int else None):
+        result["path"] = path
     return result
 
 
@@ -129,17 +135,10 @@ def repeater_echo(payload):
     """Identify a decrypted channel echo and its last (audible) forwarding hop."""
     if payload.get("payload_type") != 5 or payload.get("route_type") not in (0, 1):
         return None
-    count, size, path = payload.get("path_len"), payload.get("path_hash_size"), payload.get("path")
-    if not isinstance(count, int) or not 1 <= count <= 63 or size not in (1, 2, 3):
-        return None
-    if not isinstance(path, str) or len(path) != count * size * 2 or any(c not in "0123456789abcdefABCDEF" for c in path):
-        return None
-    if not isinstance(payload.get("message"), str) or not isinstance(payload.get("sender_timestamp"), int):
-        return None
-    if not isinstance(payload.get("chan_name"), str) or not isinstance(payload.get("chan_hash"), str):
-        return None
-    key = channel_echo_key(payload["chan_name"], payload["chan_hash"], payload["sender_timestamp"], payload["message"])
-    return key, path[-size * 2:].lower()
+    path = hop_hashes(payload.get("path"), payload.get("path_len"), payload.get("path_hash_size"))
+    if path and (key := channel_packet_key(payload)):
+        return key, path[-1]
+    return None
 
 
 # Keep TRACE replies within the original 172-byte Companion frame budget.
@@ -270,18 +269,24 @@ class Store:
             self.db.execute("INSERT INTO repeater_receipts VALUES(?,?)", (mid, hop))
         return True
 
-    def record_received_scope(self, key, scope):
+    def record_channel_reception(self, key, scope, path=None):
         rows = self.db.execute(
             "SELECT id,reception FROM messages WHERE echo_key=? AND direction='in' AND kind='channel' LIMIT 2",
             (key,)).fetchall()
-        if len(rows) != 1 or scope.get("status") == "unknown":
+        if len(rows) != 1:
             return False
         reception = json.loads(rows[0]["reception"]) if rows[0]["reception"] else {}
-        if reception.get("scope"):
-            return False  # Keep the first observed scope, including across later relays.
-        reception["scope"] = scope
+        updates = {}
+        if not reception.get("scope") and scope.get("status") != "unknown":
+            updates["scope"] = scope
+        if (path and reception.get("routing") == "flood" and reception.get("path") is None
+                and len(path) == reception.get("hops") and len(path[0]) // 2 == reception.get("path_hash_size")):
+            updates["path"] = path
+        if not updates:
+            return False
         with self.db:
-            self.db.execute("UPDATE messages SET reception=? WHERE id=?", (json.dumps(reception), rows[0]["id"]))
+            self.db.execute("UPDATE messages SET reception=? WHERE id=?",
+                            (json.dumps({**reception, **updates}), rows[0]["id"]))
         return True
 
     def acknowledge(self, code):
@@ -385,7 +390,7 @@ class Bridge:
         self.channel_hashes = {}
         self.channel_names = {}
         self.recent_echoes = deque(maxlen=300)
-        self.recent_scopes = deque(maxlen=300)
+        self.recent_channel_receptions = deque(maxlen=300)
         self.events = deque(maxlen=300)
         self.last_hops = {}
         self.acks = deque(maxlen=200)
@@ -433,23 +438,21 @@ class Bridge:
         event = {"time": time.time(), "type": kind, "payload": public(payload)}
         self.prune_last_hops()
         p = event["payload"]
-        count, size, path = p.get("path_len"), p.get("path_hash_size"), p.get("path")
-        if (kind == "RX_LOG_DATA" and p.get("route_type") in (0, 1) and p.get("payload_type") != 9
-                and isinstance(count, int) and 1 <= count <= 63 and size in (1, 2, 3)
-                and isinstance(path, str) and len(path) == count * size * 2
-                and all(c in "0123456789abcdefABCDEF" for c in path)):
-            self.last_hops[path[-size * 2:].lower()] = {
-                "time": event["time"], "snr": p.get("snr", p.get("SNR")),
-                "rssi": p.get("rssi", p.get("RSSI")),
-            }
-        if kind == "RX_LOG_DATA" and event["payload"].get("payload_type") == 5:
-            event["payload"]["received_scope"] = packet_scope(event["payload"], self.scope_candidates())
-            key = channel_packet_key(event["payload"])
-            if key:
-                scope = event["payload"]["received_scope"]
-                self.recent_scopes.append((key, scope))
-                if self.store.record_received_scope(key, scope):
-                    self.emit("message", {"received_scope": True})
+        if kind == "RX_LOG_DATA":
+            path = None
+            if p.get("route_type") in (0, 1) and p.get("payload_type") != 9:
+                path = hop_hashes(p.get("path"), p.get("path_len"), p.get("path_hash_size"))
+                if path:
+                    self.last_hops[path[-1]] = {
+                        "time": event["time"], "snr": p.get("snr", p.get("SNR")),
+                        "rssi": p.get("rssi", p.get("RSSI")),
+                    }
+            if p.get("payload_type") == 5:
+                scope = p["received_scope"] = packet_scope(p, self.scope_candidates())
+                if key := channel_packet_key(p):
+                    self.recent_channel_receptions.append((key, scope, path))
+                    if self.store.record_channel_reception(key, scope, path):
+                        self.emit("message", {"kind": "channel"})
         self.events.append(event)
         self.emit("radio", event)
 
@@ -488,20 +491,24 @@ class Bridge:
                 channel_name = self.channel_names.get(target)
                 if channel_name is not None:
                     key = channel_echo_key(channel_name, self.channel_hashes[target], p["sender_timestamp"], p.get("text", ""))
+            reception = receive_path(p)
+            mode = p.get("path_hash_mode")
+            if key and reception["routing"] == "flood" and reception["path"] is None and type(mode) is int and 0 <= mode <= 2:
+                reception["path_hash_size"] = mode + 1
             # DMs use the protocol's 6-byte prefix, including for unknown senders.
             mid = self.store.save(kind, target, "in", p.get("text", ""),
                                   p.get("sender_timestamp", time.time()), "received",
-                                  reception=receive_path(p), echo_key=key, sender_key=sender_key)
-            scope_updated = False
+                                  reception=reception, echo_key=key, sender_key=sender_key)
+            reception_updated = False
             if key:
-                for packet_key, scope in self.recent_scopes:
+                for packet_key, scope, path in self.recent_channel_receptions:
                     if packet_key == key:
-                        scope_updated = self.store.record_received_scope(key, scope) or scope_updated
+                        reception_updated = self.store.record_channel_reception(key, scope, path) or reception_updated
             if kind in ("dm", "room") and not any(k.startswith(target) for k in self.contacts):
                 self.contacts[target] = {"public_key": target, "adv_name": target, "type": 3 if kind == "room" else 1, "unknown": True}
                 self.store.set_meta("contacts", self.contacts)
                 self.changed()
-            if mid or scope_updated:
+            if mid or reception_updated:
                 self.emit("message", {"kind": kind, "target": target})
             self.log(name, p)
         elif name in ("LOGIN_SUCCESS", "LOGIN_FAILED"):
